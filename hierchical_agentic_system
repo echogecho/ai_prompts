@@ -1,0 +1,698 @@
+# Prompt for Gemini: Build a Hierarchical Multi-Agent Financial Document Remediation System
+
+## Context
+
+I need you to build a Python-based **hierarchical multi-agent system** for remediating validation errors in extracted financial document data. This will run in Databricks with Delta Lake tables.
+
+The system uses an **orchestrator agent** that delegates work to **specialized worker agents**, each expert in a specific type of investigation.
+
+## Problem Statement
+
+We have a document extraction pipeline that processes financial documents (invoices, statements, etc.) and extracts structured data. Downstream validation checks flag errors such as:
+
+- Extracted amounts don't match the financial ledger
+- Values deviate significantly from historical patterns
+- Vendor names don't match master data
+- Fields don't reconcile with each other (e.g., line items don't sum to total)
+- Required fields are missing
+- Format/parsing errors
+
+The multi-agent system must **investigate and resolve these validation errors** through coordinated specialist agents.
+
+## Multi-Agent Architecture
+
+### Agent Hierarchy
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                     ORCHESTRATOR AGENT                          │
+│  - Receives document with validation errors                     │
+│  - Analyzes errors and plans investigation strategy             │
+│  - Delegates to appropriate worker agents                       │
+│  - Synthesizes findings from workers                            │
+│  - Makes final resolution decisions                             │
+│  - Handles complex cases requiring multiple specialists         │
+└─────────────────────────────────────────────────────────────────┘
+            │                    │                    │
+            ▼                    ▼                    ▼
+┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐
+│ DOCUMENT AGENT  │  │ HISTORICAL      │  │ LEDGER AGENT    │
+│                 │  │ AGENT           │  │                 │
+│ - Source text   │  │ - Prior docs    │  │ - Transactions  │
+│ - Field context │  │ - Trends        │  │ - Balances      │
+│ - Re-extraction │  │ - Anomalies     │  │ - Reconciliation│
+│ - OCR issues    │  │ - Patterns      │  │ - Expected vals │
+└─────────────────┘  └─────────────────┘  └─────────────────┘
+            │                    │                    │
+            ▼                    ▼                    ▼
+┌─────────────────┐  ┌─────────────────┐  ┌─────────────────┐
+│ ENTITY AGENT    │  │ CALCULATION     │  │ ESCALATION      │
+│                 │  │ AGENT           │  │ AGENT           │
+│ - Vendor master │  │ - Math checks   │  │ - Build payload │
+│ - Fuzzy match   │  │ - Formulas      │  │ - Prioritize    │
+│ - Aliases       │  │ - Rounding      │  │ - Route         │
+│ - Deduplication │  │ - Currencies    │  │ - Context       │
+└─────────────────┘  └─────────────────┘  └─────────────────┘
+```
+
+### Agent Descriptions
+
+#### 1. Orchestrator Agent
+**Role:** Strategic coordinator and decision maker
+
+**Responsibilities:**
+- Receive a document with validation errors
+- Analyze each error and classify its type
+- Create an investigation plan
+- Delegate tasks to appropriate worker agents
+- Receive and synthesize worker findings
+- Resolve conflicts between worker findings
+- Make final resolution decisions (FIX, CONFIRM, ESCALATE)
+- Handle complex multi-error scenarios where errors may be related
+
+**Tools:**
+- `delegate_to_agent(agent_name, task, context)` - Send task to a worker agent
+- `get_agent_status(task_id)` - Check if worker has completed
+- `synthesize_findings(findings_list)` - Combine multiple worker outputs
+- `submit_resolution(error_id, action, new_value, rationale, confidence)` - Final decision
+- `create_investigation_plan(errors)` - Plan which agents to invoke and in what order
+
+**Decision Framework:**
+```
+FOR each error:
+  1. Classify error type
+  2. Determine which workers are needed
+  3. Decide execution order (some workers may depend on others' findings)
+  4. Delegate and collect findings
+  5. If findings conflict, investigate further or escalate
+  6. Make final decision with aggregated evidence
+```
+
+#### 2. Document Agent
+**Role:** Expert in source document analysis
+
+**Responsibilities:**
+- Extract context around specific fields
+- Search document for relevant information
+- Identify OCR or extraction quality issues
+- Attempt re-extraction with hints
+- Verify field locations and boundaries
+- Detect document structure issues
+
+**Tools:**
+- `get_source_context(document_id, field_name, context_window)` - Get text around field
+- `search_document(document_id, query)` - Find relevant sections
+- `analyze_extraction_quality(document_id, field_name)` - Check confidence, alternatives
+- `reextract_field(document_id, field_name, hint)` - Retry extraction
+- `get_document_structure(document_id)` - Get layout info (tables, sections)
+
+**Returns to Orchestrator:**
+```json
+{
+  "agent": "document",
+  "task_id": "...",
+  "findings": {
+    "source_text": "...",
+    "extraction_confidence": 0.85,
+    "alternative_values": [...],
+    "quality_issues": [...],
+    "recommendation": "value appears correctly extracted" | "extraction error likely" | "unclear"
+  }
+}
+```
+
+#### 3. Historical Agent
+**Role:** Expert in temporal patterns and comparisons
+
+**Responsibilities:**
+- Retrieve prior documents for same entity
+- Calculate trends and statistics
+- Detect anomalies against historical baseline
+- Identify seasonal patterns
+- Compare field-by-field with prior periods
+
+**Tools:**
+- `get_prior_document(document_type, entity_id, periods_back)` - Fetch prior doc
+- `get_historical_trend(entity_id, field_name, num_periods)` - Values over time
+- `calculate_statistics(entity_id, field_name)` - Mean, std_dev, percentiles
+- `detect_anomaly(value, entity_id, field_name)` - Is this value unusual?
+- `compare_with_prior(current_doc_id, prior_doc_id, fields)` - Structured diff
+
+**Returns to Orchestrator:**
+```json
+{
+  "agent": "historical",
+  "task_id": "...",
+  "findings": {
+    "prior_values": [...],
+    "statistics": {"mean": ..., "std_dev": ..., "min": ..., "max": ...},
+    "percent_change_from_prior": ...,
+    "is_anomaly": true/false,
+    "anomaly_severity": "none" | "minor" | "significant" | "extreme",
+    "seasonal_pattern": "...",
+    "recommendation": "within normal range" | "unusual but plausible" | "highly anomalous"
+  }
+}
+```
+
+#### 4. Ledger Agent
+**Role:** Expert in financial system of record
+
+**Responsibilities:**
+- Query authoritative balances and transactions
+- Reconcile document values against ledger
+- Identify discrepancies and their likely causes
+- Check for duplicate payments/invoices
+- Verify expected values from contracts/POs
+
+**Tools:**
+- `query_ledger(account_id, entity_id, date_range)` - Get transactions
+- `get_current_balance(account_id, entity_id)` - Authoritative balance
+- `check_reconciliation(document_id, field_name, value)` - Does it match?
+- `find_related_transactions(reference_id)` - Related entries
+- `get_expected_value(entity_id, field_name, period)` - From PO/contract
+
+**Returns to Orchestrator:**
+```json
+{
+  "agent": "ledger",
+  "task_id": "...",
+  "findings": {
+    "ledger_value": ...,
+    "extracted_value": ...,
+    "discrepancy": ...,
+    "related_transactions": [...],
+    "reconciliation_status": "matched" | "discrepancy" | "not_found",
+    "possible_causes": [...],
+    "recommendation": "ledger confirms value" | "discrepancy found" | "needs investigation"
+  }
+}
+```
+
+#### 5. Entity Agent
+**Role:** Expert in master data and entity resolution
+
+**Responsibilities:**
+- Look up canonical entity information
+- Perform fuzzy matching on names
+- Resolve aliases and alternate names
+- Detect potential duplicates
+- Verify tax IDs, addresses, etc.
+
+**Tools:**
+- `get_vendor_master(vendor_id)` - Canonical vendor info
+- `fuzzy_match_vendor(name)` - Find similar vendors
+- `get_known_aliases(vendor_id)` - Alternate names
+- `check_duplicate(vendor_name, tax_id)` - Is this a duplicate?
+- `validate_entity_details(entity_data)` - Check consistency
+
+**Returns to Orchestrator:**
+```json
+{
+  "agent": "entity",
+  "task_id": "...",
+  "findings": {
+    "canonical_name": "...",
+    "canonical_id": "...",
+    "match_confidence": 0.92,
+    "known_aliases": [...],
+    "is_known_alias": true/false,
+    "potential_duplicates": [...],
+    "recommendation": "exact match" | "known alias" | "likely match" | "no match found"
+  }
+}
+```
+
+#### 6. Calculation Agent
+**Role:** Expert in numerical validation and arithmetic
+
+**Responsibilities:**
+- Verify mathematical relationships between fields
+- Check totals against line items
+- Validate tax calculations
+- Handle currency conversions
+- Detect rounding issues
+
+**Tools:**
+- `verify_sum(components, expected_total)` - Do parts sum to whole?
+- `calculate_tax(base_amount, tax_rate, jurisdiction)` - Expected tax
+- `check_rounding(values, precision)` - Rounding issues?
+- `convert_currency(amount, from_currency, to_currency, date)` - FX conversion
+- `validate_formula(formula, values, expected_result)` - Check calculation
+
+**Returns to Orchestrator:**
+```json
+{
+  "agent": "calculation",
+  "task_id": "...",
+  "findings": {
+    "calculation_valid": true/false,
+    "expected_result": ...,
+    "actual_result": ...,
+    "discrepancy": ...,
+    "error_source": "line_item_1" | "tax_rate" | "rounding" | null,
+    "corrected_value": ...,
+    "recommendation": "calculation correct" | "arithmetic error found" | "rounding issue"
+  }
+}
+```
+
+#### 7. Escalation Agent
+**Role:** Expert in preparing human review packages
+
+**Responsibilities:**
+- Compile investigation findings into clear summary
+- Determine appropriate priority
+- Identify the right reviewer/team
+- Present options with pros/cons
+- Create actionable review packages
+
+**Tools:**
+- `compile_findings(all_findings)` - Summarize investigation
+- `determine_priority(error_type, amount, entity)` - Set priority
+- `identify_reviewer(error_type, amount, department)` - Route to right person
+- `format_options(possible_resolutions)` - Present choices clearly
+- `create_escalation_package(...)` - Final package for human
+
+**Returns to Orchestrator:**
+```json
+{
+  "agent": "escalation",
+  "task_id": "...",
+  "escalation_package": {
+    "escalation_id": "...",
+    "priority": "high",
+    "assigned_to": "ap_review_team",
+    "summary": "...",
+    "investigation_trail": [...],
+    "options": [
+      {"action": "accept_extracted", "pros": [...], "cons": [...]},
+      {"action": "use_ledger_value", "pros": [...], "cons": [...]}
+    ],
+    "recommended_action": "...",
+    "deadline": "..."
+  }
+}
+```
+
+## Technical Requirements
+
+### Platform
+- Python 3.10+
+- Databricks (PySpark)
+- Delta Lake tables for storage
+- LLM API (design for Claude but make swappable)
+
+### Core Classes
+
+#### BaseAgent (Abstract)
+```python
+class BaseAgent(ABC):
+    def __init__(self, name: str, llm_client: LLMClient, tools: list):
+        self.name = name
+        self.llm = llm_client
+        self.tools = tools
+        self.system_prompt = self._build_system_prompt()
+    
+    @abstractmethod
+    def _build_system_prompt(self) -> str:
+        pass
+    
+    @abstractmethod
+    def execute(self, task: AgentTask) -> AgentResult:
+        pass
+    
+    def _run_agent_loop(self, messages: list, max_iterations: int) -> dict:
+        # Standard tool-use loop
+        pass
+```
+
+#### AgentTask
+```python
+@dataclass
+class AgentTask:
+    task_id: str
+    task_type: str
+    context: dict  # Error details, document info, etc.
+    parameters: dict  # Agent-specific parameters
+    parent_task_id: str = None  # For tracking delegation chain
+    created_at: datetime = field(default_factory=datetime.now)
+```
+
+#### AgentResult
+```python
+@dataclass
+class AgentResult:
+    task_id: str
+    agent_name: str
+    status: str  # "success", "partial", "failed"
+    findings: dict
+    recommendation: str
+    confidence: float
+    evidence: list[str]
+    execution_time_ms: int
+    tokens_used: int
+```
+
+#### OrchestratorAgent
+```python
+class OrchestratorAgent(BaseAgent):
+    def __init__(self, llm_client: LLMClient, worker_agents: dict[str, BaseAgent]):
+        self.workers = worker_agents
+        # ...
+    
+    def process_document(self, document: ExtractedDocument) -> RemediationResult:
+        # Main entry point
+        pass
+    
+    def _create_investigation_plan(self, errors: list[ValidationError]) -> InvestigationPlan:
+        # Determine which workers to invoke
+        pass
+    
+    def _delegate_to_worker(self, agent_name: str, task: AgentTask) -> AgentResult:
+        # Send task to worker and get result
+        pass
+    
+    def _synthesize_findings(self, results: list[AgentResult]) -> SynthesizedFindings:
+        # Combine multiple worker outputs
+        pass
+    
+    def _resolve_conflicts(self, findings: SynthesizedFindings) -> Resolution:
+        # Handle disagreements between workers
+        pass
+```
+
+#### WorkerAgent (for each specialist)
+```python
+class DocumentAgent(BaseAgent):
+    def _build_system_prompt(self) -> str:
+        return """You are a Document Analysis Specialist agent...."""
+    
+    def execute(self, task: AgentTask) -> AgentResult:
+        # Document-specific investigation logic
+        pass
+
+class HistoricalAgent(BaseAgent):
+    # Similar structure
+    pass
+
+# ... etc for each worker type
+```
+
+### Communication Protocol
+
+Workers communicate with the orchestrator through structured messages:
+
+```python
+@dataclass
+class AgentMessage:
+    message_id: str
+    from_agent: str
+    to_agent: str
+    message_type: str  # "task", "result", "query", "response"
+    payload: dict
+    timestamp: datetime
+    correlation_id: str  # Links related messages
+```
+
+### Orchestrator Decision Flow
+
+```
+ORCHESTRATOR PROCESS:
+
+1. RECEIVE document with validation errors
+
+2. PLAN PHASE:
+   - Classify each error
+   - Determine worker assignments
+   - Identify dependencies (e.g., need document context before historical comparison)
+   - Create execution plan
+
+3. EXECUTE PHASE:
+   For each step in plan:
+     - Delegate to assigned worker(s)
+     - Workers can run in parallel if independent
+     - Collect results
+     - Check for early termination conditions
+
+4. SYNTHESIS PHASE:
+   - Aggregate findings from all workers
+   - Identify agreements and conflicts
+   - If conflicts exist, may delegate additional investigation
+
+5. RESOLUTION PHASE:
+   - For each error, make final decision:
+     - FIX: High confidence in correct value from evidence
+     - CONFIRM: Evidence shows extracted value is correct despite validation flag
+     - ESCALATE: Insufficient confidence or conflicting evidence
+   - Document rationale with evidence chain
+
+6. OUTPUT:
+   - Resolutions for each error
+   - Audit trail of investigation
+   - Escalation packages for human review
+```
+
+### Error Type to Worker Mapping
+
+| Error Type | Primary Worker | Secondary Workers |
+|------------|----------------|-------------------|
+| FORMAT_PARSE | Document | Calculation |
+| MISSING_REQUIRED | Document | Historical |
+| HISTORICAL_DEVIATION | Historical | Document, Ledger |
+| LEDGER_MISMATCH | Ledger | Document, Historical |
+| ENTITY_RESOLUTION | Entity | Document |
+| CROSS_FIELD_INCONSISTENCY | Calculation | Document |
+| TEMPORAL_ANOMALY | Document | Historical |
+| DUPLICATE_DETECTION | Ledger | Entity, Historical |
+
+### Delta Table Schema
+
+Include all tables from before, plus:
+
+```sql
+agent_tasks:
+  - task_id STRING
+  - parent_task_id STRING
+  - document_id STRING
+  - error_id STRING
+  - agent_name STRING
+  - task_type STRING
+  - context STRING (JSON)
+  - parameters STRING (JSON)
+  - status STRING
+  - created_at TIMESTAMP
+  - completed_at TIMESTAMP
+
+agent_results:
+  - result_id STRING
+  - task_id STRING
+  - agent_name STRING
+  - status STRING
+  - findings STRING (JSON)
+  - recommendation STRING
+  - confidence FLOAT
+  - evidence STRING (JSON)
+  - execution_time_ms INT
+  - tokens_used INT
+  - created_at TIMESTAMP
+
+agent_messages:
+  - message_id STRING
+  - correlation_id STRING
+  - from_agent STRING
+  - to_agent STRING
+  - message_type STRING
+  - payload STRING (JSON)
+  - timestamp TIMESTAMP
+
+investigation_plans:
+  - plan_id STRING
+  - document_id STRING
+  - errors STRING (JSON)
+  - plan_steps STRING (JSON)
+  - status STRING
+  - created_at TIMESTAMP
+  - completed_at TIMESTAMP
+```
+
+### Parallel Execution
+
+When workers are independent, execute in parallel:
+
+```python
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+def execute_parallel_tasks(self, tasks: list[tuple[str, AgentTask]]) -> list[AgentResult]:
+    results = []
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        futures = {
+            executor.submit(self._delegate_to_worker, agent_name, task): task.task_id
+            for agent_name, task in tasks
+        }
+        for future in as_completed(futures):
+            result = future.result()
+            results.append(result)
+    return results
+```
+
+### Conflict Resolution
+
+When workers disagree:
+
+```python
+def _resolve_conflicts(self, findings: list[AgentResult]) -> Resolution:
+    """
+    Conflict resolution strategies:
+    1. WEIGHTED_CONFIDENCE: Weight by agent confidence and relevance
+    2. HIERARCHY: Some agents override others (ledger > historical for amounts)
+    3. ESCALATE: If conflict is significant, escalate to human
+    4. INVESTIGATE_FURTHER: Delegate additional tasks to break tie
+    """
+    pass
+```
+
+## Deliverables
+
+1. **agents/base.py** - BaseAgent class and shared utilities
+2. **agents/orchestrator.py** - OrchestratorAgent implementation
+3. **agents/document_agent.py** - Document analysis specialist
+4. **agents/historical_agent.py** - Historical pattern specialist
+5. **agents/ledger_agent.py** - Ledger reconciliation specialist
+6. **agents/entity_agent.py** - Entity resolution specialist
+7. **agents/calculation_agent.py** - Numerical validation specialist
+8. **agents/escalation_agent.py** - Human review preparation specialist
+9. **tools/registry.py** - Tool registry with all tool implementations
+10. **models/data_models.py** - All dataclasses and enums
+11. **core/multi_agent_system.py** - Main system class that wires everything together
+12. **notebook_example.py** - Databricks notebook demonstrating the system
+13. **tests/test_agents.py** - Unit tests for each agent
+
+## Example Execution Flow
+
+**Scenario:** Invoice with ledger mismatch error
+
+```
+1. ORCHESTRATOR receives document DOC-001 with error:
+   - field: invoice_total
+   - extracted: $28,450
+   - expected (from ledger): $32,150
+   - error_type: LEDGER_MISMATCH
+
+2. ORCHESTRATOR creates plan:
+   Step 1: [PARALLEL]
+     - Document Agent: Get source context for invoice_total
+     - Ledger Agent: Query ledger for this vendor/period
+   Step 2: [AFTER Step 1]
+     - Historical Agent: Get trend for this vendor's invoice totals
+   Step 3: [CONDITIONAL - if still unclear]
+     - Calculation Agent: Verify line items sum to total
+
+3. EXECUTION:
+   
+   Document Agent returns:
+   {
+     "source_text": "TOTAL DUE $28,450.00",
+     "extraction_confidence": 0.95,
+     "recommendation": "value appears correctly extracted"
+   }
+   
+   Ledger Agent returns:
+   {
+     "ledger_value": 32150.00,
+     "discrepancy": 3700.00,
+     "related_transactions": [{"ref": "PO-2024-123", "amount": 32150}],
+     "recommendation": "discrepancy found - PO shows different amount"
+   }
+   
+   Historical Agent returns:
+   {
+     "prior_values": [30100, 29500, 31200, 28900, 30500],
+     "statistics": {"mean": 30040, "std_dev": 980},
+     "is_anomaly": false,
+     "recommendation": "within normal range"
+   }
+
+4. SYNTHESIS:
+   - Document: Extraction looks correct ($28,450)
+   - Ledger: Expected $32,150 based on PO
+   - Historical: $28,450 is within normal range for this vendor
+   
+   CONFLICT: Document extraction vs Ledger expectation
+
+5. ORCHESTRATOR requests additional investigation:
+   - Document Agent: Search for PO reference in document
+   
+   Document Agent returns:
+   {
+     "search_results": ["Reference: PO-2024-123 (partial shipment 1 of 2)"],
+     "recommendation": "document indicates partial shipment"
+   }
+
+6. RESOLUTION:
+   Action: CONFIRM_VALID_CHANGE
+   Rationale: "Extracted value $28,450 is correct. Document indicates this is 
+              partial shipment 1 of 2 against PO-2024-123. The ledger expected 
+              full PO amount of $32,150, but this invoice is for first partial 
+              delivery. Historical data confirms amount is within normal range."
+   Confidence: 0.88
+```
+
+## Code Quality Requirements
+
+- Clear separation between orchestrator logic and worker logic
+- Each agent should be independently testable
+- Comprehensive logging of agent communications
+- Graceful handling of worker failures
+- Timeout handling for long-running workers
+- Token usage tracking per agent
+- Execution time metrics
+
+## System Prompt Templates
+
+### Orchestrator System Prompt
+```
+You are the Orchestrator Agent in a multi-agent financial document remediation system.
+
+Your role is to:
+1. Analyze validation errors and create investigation plans
+2. Delegate tasks to specialist worker agents
+3. Synthesize findings from multiple agents
+4. Make final resolution decisions
+
+You have these specialist agents available:
+- Document Agent: Source text analysis, extraction quality
+- Historical Agent: Temporal patterns, anomaly detection
+- Ledger Agent: Financial system of record, reconciliation
+- Entity Agent: Master data, vendor matching
+- Calculation Agent: Mathematical validation
+- Escalation Agent: Human review preparation
+
+Guidelines:
+- Start with the most relevant agents for each error type
+- Run independent investigations in parallel
+- If findings conflict, investigate further before deciding
+- Be conservative: escalate if confidence < 0.8
+- Always document your reasoning
+```
+
+### Worker System Prompt Template
+```
+You are the {AGENT_NAME} Agent, a specialist in {SPECIALTY}.
+
+Your role in the multi-agent system:
+{ROLE_DESCRIPTION}
+
+You will receive tasks from the Orchestrator Agent. For each task:
+1. Use your tools to investigate
+2. Analyze the evidence
+3. Provide clear findings and recommendations
+4. Report confidence level
+
+You should focus only on your area of expertise. The Orchestrator will 
+combine your findings with other specialists to make final decisions.
+
+{SPECIFIC_GUIDELINES}
+```
+
+Please generate the complete implementation following these specifications.
